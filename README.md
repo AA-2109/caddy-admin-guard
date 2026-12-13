@@ -83,7 +83,8 @@ cd caddy-admin-guard
 sudo bash lxc/install.sh
 ```
 
-**Automatic Caddy Panel configuration:** if Caddy Panel is
+**Automatic [Caddy Panel](https://github.com/AA-2109/caddy-panel)
+configuration:** if Caddy Panel is
 installed on the same host (env file
 `/etc/caddy-panel/caddy-panel.env`), the installer writes
 `CADDY_ADMIN_URL`, `CADDY_ADMIN_TOKEN` and
@@ -243,6 +244,14 @@ shellcheck lxc/*.sh tests/panel_env_test.sh
 ```
 
 Standard library only; `go.mod` has no dependencies.
+
+## Related
+
+- [Caddy Panel](https://github.com/AA-2109/caddy-panel) — web
+  admin UI for Caddy with safe Caddyfile editing and Pi-hole DNS
+  sync. It speaks to this guard natively
+  (`CADDY_ADMIN_TOKEN` + TLS fingerprint pinning), and the guard
+  installer auto-configures it on the same host.
 
 ## License
 
