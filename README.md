@@ -70,8 +70,35 @@ the printed fingerprint (Caddy Panel:
 ```bash
 git clone https://github.com/AA-2109/caddy-admin-guard.git
 cd caddy-admin-guard
-sudo bash lxc/install.sh   # generates token, prints it once
+sudo bash lxc/install.sh
 ```
+
+**Automatic Caddy Panel configuration:** if Caddy Panel is
+installed on the same host (env file
+`/etc/caddy-panel/caddy-panel.env`), the installer writes
+`CADDY_ADMIN_URL`, `CADDY_ADMIN_TOKEN` and
+`CADDY_ADMIN_TLS_FINGERPRINT` into it for you — no copying tokens
+by hand. Details:
+
+- Fresh install: the generated token goes straight into the panel
+  env file (mode 600, one-time `.bak` backup) and is **not
+  printed**. Other lines/comments in the file are preserved.
+- Upgrade: an existing `CADDY_ADMIN_TOKEN` in the panel env is
+  left untouched (only its hash is known guard-side); URL and
+  fingerprint are refreshed. If the panel env has no token yet, a
+  new named token (`panel`, `panel-2`, …) is generated, its hash
+  added alongside the existing ones, and the plaintext written to
+  the panel env.
+- The panel service is restarted only if its env actually
+  changed; idempotent re-runs change nothing and restart nothing.
+- Opt out with `sudo bash lxc/install.sh --no-panel-env`, or point
+  at a different file with `PANEL_ENV_FILE=/path/to/env`. With no
+  panel env file (or opt-out), the three values are printed for
+  manual configuration instead.
+- `uninstall.sh` removes the three vars again, but only values
+  that still match what the guard wrote (token checked by hash);
+  values you edited by hand are left alone and reported. The
+  panel then falls back to its default direct loopback connection.
 
 Idempotent; re-running upgrades in place and keeps config, tokens
 and certificate. `sudo bash lxc/uninstall.sh [--purge]` removes it.
@@ -81,7 +108,11 @@ and certificate. `sudo bash lxc/uninstall.sh [--purge]` removes it.
 See [`docker-compose.example.yml`](docker-compose.example.yml):
 Caddy publishes `127.0.0.1:2019:2019` (loopback only), the guard
 runs with host networking on `:2020`. The image is a static binary
-in a scratch image.
+in a scratch image. There is no shared env file in the Docker
+setup, so set the panel's `CADDY_ADMIN_URL` / `CADDY_ADMIN_TOKEN`
+/ `CADDY_ADMIN_TLS_FINGERPRINT` in your compose file manually
+(token from `gen-token`, fingerprint from the guard's startup
+log).
 
 ## Configuration
 
@@ -148,6 +179,8 @@ Threat model and limitations: [docs/SECURITY.md](docs/SECURITY.md).
 ```bash
 go test -race ./...
 go vet ./...
+bash tests/panel_env_test.sh   # installer panel-env logic
+shellcheck lxc/*.sh tests/panel_env_test.sh
 ```
 
 Standard library only; `go.mod` has no dependencies.

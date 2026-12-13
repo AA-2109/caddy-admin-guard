@@ -37,6 +37,16 @@ The guard assumes:
 - Named tokens (`panel:…`, `script:…`) are individually
   revocable: remove the entry and restart. The audit log records
   the token name, never the token.
+- The LXC installer can write the panel's token directly into
+  Caddy Panel's env file (`/etc/caddy-panel/caddy-panel.env`,
+  mode 600, one-time `.bak` backup also mode 600) so it is never
+  printed or copied by hand. That means the plaintext token
+  exists in exactly one place: the panel env file on the same
+  host, readable only by root — the same trust level as the
+  panel's other secrets there. Guard-side only the hash is
+  stored. Use `--no-panel-env` if you prefer to distribute the
+  token yourself. Uninstall removes the vars only if they still
+  match what the guard wrote (token verified by hash).
 
 ## Hardening included
 
