@@ -1,0 +1,45 @@
+# Example: Caddy + guard on the same host. Caddy's admin API stays
+# on loopback (no Caddyfile change); Docker publishes it to host
+# loopback only, and the guard (host networking) is the only
+# network-facing, authenticated path to it. Management tools on
+# other hosts talk to https://<host>:2020 with a bearer token.
+#
+# Generate a token first:
+#   docker compose run --rm caddy-admin-guard gen-token -name panel
+# Put the printed TOKEN_HASH below; give the token to the client.
+
+services:
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      # Admin API to host loopback ONLY. The 127.0.0.1 prefix is
+      # essential; without it the unauthenticated API is LAN-wide.
+      - "127.0.0.1:2019:2019"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile
+      - caddy_data:/data
+      - caddy_config:/config
+
+  caddy-admin-guard:
+    build: .
+    image: caddy-admin-guard:latest
+    restart: unless-stopped
+    # Host networking: binds :2020 on the host, reaches the admin
+    # API via host loopback. Linux only.
+    network_mode: host
+    environment:
+      LISTEN_ADDR: ":2020"
+      UPSTREAM: "http://127.0.0.1:2019"
+      TOKEN_HASH: "panel:REPLACE_WITH_HASH_FROM_GEN_TOKEN"
+      # ALLOW_CIDRS: "192.168.1.0/24"
+      # READ_ONLY: "1"
+    volumes:
+      - guard_state:/state
+
+volumes:
+  caddy_data:
+  caddy_config:
+  guard_state:

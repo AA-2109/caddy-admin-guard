@@ -1,0 +1,32 @@
+[Unit]
+Description=Authenticated proxy for Caddy admin API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=caddyguard
+Group=caddyguard
+EnvironmentFile=/etc/caddy-admin-guard/guard.env
+ExecStart=/opt/caddy-admin-guard/caddy-admin-guard
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/caddy-admin-guard
+StateDirectory=caddy-admin-guard
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,79 @@
+# Security
+
+## Threat model
+
+Caddy's admin API is unauthenticated and total: whoever reaches it
+owns the Caddy configuration. It must stay bound to loopback
+(Caddy's default). caddy-admin-guard exists so that management
+tools on other hosts/containers do not force you to change that.
+
+The guard assumes:
+
+- The guard host itself is trusted; the admin API is reachable
+  only via loopback (or a loopback-only Docker port publish,
+  `127.0.0.1:2019:2019`).
+- Clients hold bearer tokens; a token holder is a Caddy admin.
+  The allowlist limits accidents and blast radius (no `/stop`, no
+  pprof, no rebinding the admin listener), it does not make a
+  stolen token safe. Use `READ_ONLY` for monitoring-only clients
+  and `ALLOW_CIDRS` to shrink who can even attempt auth.
+- TLS protects the token in transit. With the generated
+  self-signed certificate, clients must pin the SHA-256
+  fingerprint printed at startup (Caddy Panel:
+  `CADDY_ADMIN_TLS_FINGERPRINT`); skipping verification entirely
+  (`-k` / insecure mode) allows a LAN man-in-the-middle to steal
+  the token.
+
+## Token handling
+
+- Tokens are 256-bit random values from `gen-token`. Only their
+  SHA-256 hashes are stored (`TOKEN_HASH`/`TOKEN_FILE`, env file
+  mode 0600 in the LXC install).
+- Comparison is constant-time; failure responses are generic.
+- The `Authorization` header is stripped before proxying and never
+  logged. This matters beyond hygiene: **Caddy versions before
+  2.11.3 logged the `Authorization` header in clear text**, so
+  forwarding it upstream would write your token into Caddy's logs.
+- Named tokens (`panel:…`, `script:…`) are individually
+  revocable: remove the entry and restart. The audit log records
+  the token name, never the token.
+
+## Hardening included
+
+- Endpoint allowlist (see README); everything else `403`.
+- `POST /load` bodies that set `admin.listen` to a non-loopback
+  address are refused, as are `/config/admin*` mutations: the
+  guard will not help re-expose the raw API.
+- Path normalization rejects `..`, `.`, `//`, backslashes and
+  percent-encoded separators before allowlist matching.
+- Per-IP failed-auth lockout (5 → 5 min, escalating to 1 h),
+  optional CIDR allowlist, 10 MiB body cap, header/read/write/
+  idle timeouts, TLS 1.2+.
+- Upstream errors return a generic `502` without leaking the
+  upstream address.
+- `/healthz` is unauthenticated and returns only `ok` — no
+  version or config information.
+- systemd unit: dedicated user, `ProtectSystem=strict`,
+  `NoNewPrivileges`, private tmp/devices, restricted address
+  families. Docker image: static binary in scratch, non-root.
+
+## Limitations
+
+- Bearer tokens are shared secrets: no per-request signing, no
+  expiry. Rotate by issuing a new named token, switching the
+  client, then removing the old entry.
+- Lockout state is in-memory; restarting the guard clears it.
+- The guard does not authenticate Caddy to the client beyond TLS
+  (fingerprint pinning covers the self-signed case).
+- Caddy's native `admin.remote` mTLS listener is the built-in
+  alternative if you prefer client certificates; it exposes the
+  full API without an allowlist or read-only mode.
+
+## Reporting vulnerabilities
+
+Please report vulnerabilities privately via GitHub private
+vulnerability reporting (Security → Report a vulnerability) rather
+than public issues. Include version, deployment method, and
+reproduction steps; redact tokens and keys. This is a homelab
+tool with no support SLA, but security reports are reviewed
+promptly.
