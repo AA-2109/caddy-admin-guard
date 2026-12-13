@@ -397,7 +397,7 @@ func TestCertGenerationAndFingerprint(t *testing.T) {
 	dir := t.TempDir()
 	certPath := dir + "/cert.pem"
 	keyPath := dir + "/key.pem"
-	cert, fp, err := loadOrCreateCert(certPath, keyPath)
+	cert, fp, err := loadOrCreateCert(certPath, keyPath, ":2020")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,7 +405,7 @@ func TestCertGenerationAndFingerprint(t *testing.T) {
 		t.Fatalf("fingerprint = %q", fp)
 	}
 	// Second load returns same cert/fingerprint (persisted).
-	_, fp2, err := loadOrCreateCert(certPath, keyPath)
+	_, fp2, err := loadOrCreateCert(certPath, keyPath, ":2020")
 	if err != nil || fp2 != fp {
 		t.Fatalf("reload fingerprint %q vs %q err %v", fp2, fp, err)
 	}

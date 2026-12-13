@@ -56,6 +56,9 @@ systemctl daemon-reload
 rm -rf /opt/caddy-admin-guard
 
 if [[ $PURGE == 1 ]]; then
+  # The one-time panel env backup holds the pre-guard panel env,
+  # secrets included; purge means purge.
+  remove_panel_env_backup "$PANEL_ENV_FILE"
   rm -rf "$ETC_DIR" "$STATE_DIR"
   if id -u caddyguard >/dev/null 2>&1; then
     userdel caddyguard 2>/dev/null || true

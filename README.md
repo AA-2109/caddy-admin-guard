@@ -36,6 +36,14 @@ you want a token in an env file, use this.
 
 ## Quickstart
 
+Build it (Go 1.27+, or download a release binary):
+
+```bash
+git clone https://github.com/AA-2109/caddy-admin-guard.git
+cd caddy-admin-guard
+CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o caddy-admin-guard .
+```
+
 Generate a token:
 
 ```bash
@@ -50,7 +58,7 @@ Run the guard next to Caddy:
 
 ```bash
 TOKEN_HASH=panel:<sha256hex> caddy-admin-guard
-# caddy-admin-guard 1.0.0 listening on https://:2020 -> http://127.0.0.1:2019
+# caddy-admin-guard 0.1.0 listening on https://:2020 -> http://127.0.0.1:2019
 # TLS certificate SHA-256 fingerprint: AA:BB:...
 ```
 
@@ -101,7 +109,14 @@ by hand. Details:
   panel then falls back to its default direct loopback connection.
 
 Idempotent; re-running upgrades in place and keeps config, tokens
-and certificate. `sudo bash lxc/uninstall.sh [--purge]` removes it.
+and certificate. The binary is replaced atomically with the
+previous one kept as `.prev`; if the new binary fails to start,
+the installer rolls back. A freshly generated token that could
+not be delivered (restart failure, fingerprint unreadable) is
+saved mode 600 in `/var/lib/caddy-admin-guard/INITIAL_PANEL_TOKEN`
+instead of being lost. `sudo bash lxc/uninstall.sh [--purge]`
+removes it; `--purge` also deletes config/state/certificate and
+the one-time panel env `.bak` backup.
 
 ### Docker
 
@@ -126,13 +141,30 @@ Environment variables (flags `-listen`, `-upstream`, `-tls-cert`,
 | `TOKEN_HASH` | — | `name:sha256hex` entries, comma-separated |
 | `TOKEN_FILE` | — | File with the same format, one entry per line |
 | `TLS_CERT` / `TLS_KEY` | `guard-cert.pem` / `guard-key.pem` | Generated self-signed if missing, persisted |
-| `AUDIT_LOG` | `stdout` | Audit log path or `stdout` |
+| `AUDIT_LOG` | `stdout` | Audit log path or `stdout` (journal). Under systemd, a file path must be inside `/var/lib/caddy-admin-guard/` — `ProtectSystem=strict` makes other paths unwritable and startup fails if the log cannot be opened |
 | `ALLOW_CIDRS` | — | Source CIDR allowlist, e.g. `192.168.1.0/24` |
-| `READ_ONLY` | off | Deny all config-mutating requests |
+| `READ_ONLY` | off | Deny all config-mutating requests. Accepted: `1/true/yes/on`, `0/false/no/off`; anything else refuses startup (no fail-open on typos) |
 | `MAX_BODY_MIB` | `10` | Request body cap |
+| `MAX_CONCURRENT` | `64` | Concurrent request limit; excess gets `503` |
 
 Multiple named tokens let each client have its own revocable
 credential; the audit log records which token was used.
+
+### Token rotation and revocation
+
+```bash
+# Issue a replacement (appends its hash to the guard env file):
+sudo /opt/caddy-admin-guard/caddy-admin-guard add-token -name panel-2
+sudo systemctl restart caddy-admin-guard
+# Switch the client to the new token, then revoke the old one:
+# remove its entry from TOKEN_HASH in
+# /etc/caddy-admin-guard/guard.env (or its line in TOKEN_FILE)
+# and restart the guard again.
+```
+
+`gen-token` only prints a hash for manual configuration;
+`add-token` actually installs it. Duplicate names or hashes are
+refused.
 
 ## Endpoint allowlist
 
@@ -144,14 +176,23 @@ Everything not listed is denied (`403`), including `/stop` and
 | GET | `/config`, `/config/*` | Read config |
 | GET | `/id/*` | Read by ID |
 | GET | `/reverse_proxy/upstreams` | Upstream health |
-| POST | `/load` | Replace config; refused if it rebinds `admin.listen` beyond loopback |
+| POST | `/load` | Replace config; admin section inspected (below) |
 | POST | `/adapt` | Adapt Caddyfile |
-| POST/PATCH/PUT/DELETE | `/config/*` | Mutate config, except `/config/admin*` |
-| GET | `/healthz` | Unauthenticated, returns only `ok` |
+| POST/PATCH/PUT/DELETE | `/config/<path>` | Mutate config, except the exact `/config/admin` segment (`/config/administrator` is an ordinary key). Replacing the root (`/config`, `/config/`) is denied — use `/load` |
+| GET | `/healthz` | Unauthenticated, returns only `ok`; still subject to `ALLOW_CIDRS` |
 
-In `READ_ONLY` mode only the GET rows are allowed. Path traversal
+Everything else is denied, including HEAD and OPTIONS. In
+`READ_ONLY` mode only the GET rows are allowed. Path traversal
 and encoding tricks (`..`, `%2e`, `%2f`, `%5c`, `//`) are rejected
 before the allowlist check.
+
+**`/load` admin-section policy:** the body must be valid JSON.
+The `admin` section must be absent, or contain only a loopback
+`listen` (`localhost`/`127.0.0.0/8`/`::1`), `enforce_origin: true`,
+and `origins` (which requires `enforce_origin: true`). Refused:
+`admin.remote` (would open a second unguarded listener),
+`listen: "off"`, wildcard/LAN/unix-socket listens,
+`enforce_origin: false`, and any other admin key.
 
 ## Security properties
 
@@ -159,18 +200,34 @@ before the allowlist check.
   comparison; generic `401` body.
 - The `Authorization` header is **never forwarded upstream** —
   important because Caddy versions before 2.11.3 logged it in
-  clear text.
+  clear text. `Origin`, `Cookie` and `X-Forwarded-*` are also
+  stripped. The bearer scheme is case-insensitive; duplicate
+  `Authorization` headers are rejected.
 - The upstream `Host` header is set to the upstream's own address
   (`127.0.0.1:2019`): Caddy validates Host against its listen
   address as DNS-rebinding protection and would otherwise `403`.
 - Failed-auth lockout per source IP: 5 failures → 5 minutes,
-  escalating to 1 hour.
-- Optional source CIDR allowlist, body size cap, header/read/write
-  timeouts.
+  escalating to 1 hour, with accurate `Retry-After`; failures
+  decay and escalation resets after a clean hour, and tracked
+  IPs are pruned/bounded.
+- Optional source CIDR allowlist (including `/healthz`), body
+  size cap, concurrency limit, header/read/write timeouts.
 - Structured JSON audit log: time, source IP, token name, method,
   path, status, duration. Never bodies, never tokens.
-- TLS 1.2+, self-signed cert generated on first run with the
-  fingerprint printed for pinning, or bring your own cert.
+- TLS 1.2+, self-signed cert generated on first run (SANs include
+  hostname and LAN IPs) with the fingerprint printed for pinning,
+  or bring your own cert. Expired self-signed pairs regenerate;
+  CA-issued certs are never overwritten.
+
+## Limitations
+
+- `UPSTREAM` must be a plain `http://` (or publicly-trusted
+  `https://`) admin API. An https upstream with a self-signed
+  certificate is not supported (no pin/insecure option — the
+  upstream is expected on loopback), and a unix-socket admin API
+  (`admin unix//...`) is not supported.
+- A token holder is a Caddy admin; the allowlist limits accidents,
+  not a stolen token. See [docs/SECURITY.md](docs/SECURITY.md).
 
 Threat model and limitations: [docs/SECURITY.md](docs/SECURITY.md).
 

@@ -35,8 +35,10 @@ services:
       UPSTREAM: "http://127.0.0.1:2019"
       TOKEN_HASH: "panel:REPLACE_WITH_HASH_FROM_GEN_TOKEN"
       # ALLOW_CIDRS: "192.168.1.0/24"
-      # READ_ONLY: "1"
+      # READ_ONLY: "1"  # 1/true/yes/on or 0/false/no/off; typos refuse startup
     volumes:
+      # Named volume inherits the image's /state ownership
+      # (65534), so the non-root guard can write its certificate.
       - guard_state:/state
 
 volumes:

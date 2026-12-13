@@ -1,2 +1,11 @@
 *.pem
-caddy-admin-guard
+/caddy-admin-guard
+/caddy-admin-guard.prev
+guard.env
+*.env
+*.bak
+token*.txt
+tokens.txt
+/state/
+.initial-panel-token
+INITIAL_PANEL_TOKEN

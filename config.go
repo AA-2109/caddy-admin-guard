@@ -23,6 +23,7 @@ type config struct {
 	AllowCIDRsRaw string
 	ReadOnly      bool
 	MaxBodyBytes  int64
+	MaxConcurrent int
 }
 
 func envOr(key, def string) string {
@@ -33,6 +34,10 @@ func envOr(key, def string) string {
 }
 
 func loadConfig(args []string) (*config, error) {
+	readOnlyEnv, err := envBool("READ_ONLY")
+	if err != nil {
+		return nil, err
+	}
 	fs := flag.NewFlagSet("caddy-admin-guard", flag.ContinueOnError)
 	listen := fs.String("listen", envOr("LISTEN_ADDR", ":2020"),
 		"listen address (env LISTEN_ADDR)")
@@ -46,7 +51,7 @@ func loadConfig(args []string) (*config, error) {
 		"audit log path or stdout (env AUDIT_LOG)")
 	allowCIDRs := fs.String("allow-cidrs", os.Getenv("ALLOW_CIDRS"),
 		"comma-separated source CIDRs allowed to connect (env ALLOW_CIDRS)")
-	readOnly := fs.Bool("read-only", envBool("READ_ONLY"),
+	readOnly := fs.Bool("read-only", readOnlyEnv,
 		"deny all config-mutating requests (env READ_ONLY)")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -61,6 +66,14 @@ func loadConfig(args []string) (*config, error) {
 		AllowCIDRsRaw: strings.TrimSpace(*allowCIDRs),
 		ReadOnly:      *readOnly,
 		MaxBodyBytes:  10 << 20,
+		MaxConcurrent: 64,
+	}
+	if v := strings.TrimSpace(os.Getenv("MAX_CONCURRENT")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 10000 {
+			return nil, fmt.Errorf("MAX_CONCURRENT must be 1-10000, got %q", v)
+		}
+		cfg.MaxConcurrent = n
 	}
 	if v := strings.TrimSpace(os.Getenv("MAX_BODY_MIB")); v != "" {
 		mib, err := strconv.ParseInt(v, 10, 64)
@@ -112,12 +125,19 @@ func loadConfig(args []string) (*config, error) {
 	return cfg, nil
 }
 
-func envBool(key string) bool {
+// envBool parses a boolean env var strictly. A security toggle
+// must never fail open on a typo (READ_ONLY=ture), so unknown
+// values are a startup error, not silently false.
+func envBool(key string) (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "", "0", "false", "no", "off":
+		return false, nil
 	case "1", "true", "yes", "on":
-		return true
+		return true, nil
 	}
-	return false
+	return false, fmt.Errorf(
+		"%s must be one of 1/true/yes/on or 0/false/no/off, got %q",
+		key, os.Getenv(key))
 }
 
 // loadTokens reads TOKEN_HASH and/or TOKEN_FILE. Format, comma- or
@@ -125,6 +145,7 @@ func envBool(key string) bool {
 // defaults to "default"). Only hashes are ever stored.
 func loadTokens() (map[string][32]byte, error) {
 	tokens := map[string][32]byte{}
+	byHash := map[[32]byte]string{}
 	add := func(spec string) error {
 		for _, entry := range strings.FieldsFunc(spec, func(r rune) bool {
 			return r == ',' || r == '\n' || r == '\r'
@@ -150,7 +171,15 @@ func loadTokens() (map[string][32]byte, error) {
 			if _, dup := tokens[name]; dup {
 				return fmt.Errorf("duplicate token name %q", name)
 			}
+			if other, dup := byHash[sum]; dup {
+				// Same secret under two names would make audit
+				// attribution nondeterministic.
+				return fmt.Errorf(
+					"tokens %q and %q have the same hash; each name needs its own token",
+					other, name)
+			}
 			tokens[name] = sum
+			byHash[sum] = name
 		}
 		return nil
 	}

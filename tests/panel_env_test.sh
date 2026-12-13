@@ -162,6 +162,98 @@ GOT=$(cert_fingerprint "$TMP/cert.pem")
 WANT=$(openssl x509 -in "$TMP/cert.pem" -noout -fingerprint -sha256 | sed 's/^[^=]*=//')
 ok "fingerprint: matches openssl" eq "$GOT" "$WANT"
 
+
+# --- empty fingerprint never overwrites a good pin ----------------
+PANEL5="$TMP/panel5.env"
+cat >"$PANEL5" <<EOF
+CADDY_ADMIN_URL=$URL
+CADDY_ADMIN_TOKEN=tok
+CADDY_ADMIN_TLS_FINGERPRINT=$FP
+EOF
+BEFORE=$(sha256sum "$PANEL5")
+if sync_panel_env "$PANEL5" "$URL" "" "" >/dev/null 2>&1; then
+  ok "empty fp: sync fails" false
+else
+  ok "empty fp: sync fails" true
+fi
+ok "empty fp: pin preserved" eq "$(env_get "$PANEL5" CADDY_ADMIN_TLS_FINGERPRINT)" "$FP"
+ok "empty fp: file unchanged" eq "$BEFORE" "$(sha256sum "$PANEL5")"
+
+# --- symlinked panel env: write through, link preserved -----------
+TARGET="$TMP/real-panel.env"
+echo "HOMELAB_DOMAIN=home.arpa" >"$TARGET"
+LINK="$TMP/link-panel.env"
+ln -s "$TARGET" "$LINK"
+sync_panel_env "$LINK" "$URL" "link-token" "$FP" >/dev/null
+ok "symlink: still a symlink" test -L "$LINK"
+ok "symlink: target updated" eq "$(env_get "$TARGET" CADDY_ADMIN_TOKEN)" "link-token"
+ok "symlink: backup next to target" test -f "$TARGET.bak"
+
+# --- ownership preserved across rewrite ---------------------------
+PANEL6="$TMP/panel6.env"
+echo "HOMELAB_DOMAIN=home.arpa" >"$PANEL6"
+OWNER_BEFORE=$(stat -c '%u:%g' "$PANEL6")
+sync_panel_env "$PANEL6" "$URL" "tok" "$FP" >/dev/null
+ok "ownership: preserved" eq "$(stat -c '%u:%g' "$PANEL6")" "$OWNER_BEFORE"
+
+# --- quoted TOKEN_HASH append -------------------------------------
+GUARDQ="$TMP/guard-quoted.env"
+printf 'TOKEN_HASH="panel:%s"\n' "$OLD_HASH" >"$GUARDQ"
+NEW_HASH=$(printf 'new-token' | sha256sum | cut -d' ' -f1)
+guard_add_token_hash "$GUARDQ" script "$NEW_HASH"
+ok "quoted hash: appended inside quotes" \
+  contains "$GUARDQ" "TOKEN_HASH=\"panel:$OLD_HASH,script:$NEW_HASH\""
+GUARDQ2="$TMP/guard-squoted.env"
+printf "TOKEN_HASH='panel:%s'\n" "$OLD_HASH" >"$GUARDQ2"
+guard_add_token_hash "$GUARDQ2" script "$NEW_HASH"
+ok "single-quoted hash: appended inside quotes" \
+  contains "$GUARDQ2" "TOKEN_HASH='panel:$OLD_HASH,script:$NEW_HASH'"
+
+# --- TOKEN_FILE tokens visible to uninstall matching --------------
+TOKENFILE="$TMP/tokens.txt"
+FILE_TOKEN="file-token-123"
+FILE_HASH=$(printf '%s' "$FILE_TOKEN" | sha256sum | cut -d' ' -f1)
+echo "fromfile:$FILE_HASH" >"$TOKENFILE"
+GUARDF="$TMP/guard-file.env"
+cat >"$GUARDF" <<EOF
+TOKEN_FILE=$TOKENFILE
+EOF
+ok "token_file: hash matches" guard_token_hash_matches "$GUARDF" "$FILE_TOKEN"
+ok "token_file: name considered for uniqueness" \
+  eq "$(unique_token_name "$GUARDF" fromfile)" "fromfile-2"
+PANEL7="$TMP/panel7.env"
+cat >"$PANEL7" <<EOF
+CADDY_ADMIN_URL=$URL
+CADDY_ADMIN_TOKEN=$FILE_TOKEN
+CADDY_ADMIN_TLS_FINGERPRINT=$FP
+EOF
+panel_env_remove_matching "$PANEL7" "$URL" "$FP" "$GUARDF"
+ok "token_file: uninstall removes token" eq "$(env_get "$PANEL7" CADDY_ADMIN_TOKEN)" ""
+
+# --- .bak removal on purge ----------------------------------------
+ok "bak: exists before purge" test -f "$PANEL.bak"
+remove_panel_env_backup "$PANEL" >/dev/null
+ok "bak: removed" bash -c "test ! -e '$PANEL.bak'"
+
+# --- atomic binary install + rollback -----------------------------
+BINDIR="$TMP/bin-install"
+mkdir -p "$BINDIR"
+echo "v1" >"$TMP/binary-v1"; chmod +x "$TMP/binary-v1"
+echo "v2" >"$TMP/binary-v2"; chmod +x "$TMP/binary-v2"
+atomic_install_binary "$TMP/binary-v1" "$BINDIR/guard"
+ok "atomic: v1 installed" eq "$(cat "$BINDIR/guard")" "v1"
+atomic_install_binary "$TMP/binary-v2" "$BINDIR/guard"
+ok "atomic: v2 installed" eq "$(cat "$BINDIR/guard")" "v2"
+ok "atomic: prev kept" eq "$(cat "$BINDIR/guard.prev")" "v1"
+ok "atomic: executable" test -x "$BINDIR/guard"
+rollback_binary "$BINDIR/guard"
+ok "rollback: v1 restored" eq "$(cat "$BINDIR/guard")" "v1"
+if rollback_binary "$BINDIR/nonexistent"; then
+  ok "rollback: no prev fails" false
+else
+  ok "rollback: no prev fails" true
+fi
+
 echo
 echo "$PASS passed, $FAIL failed"
 [[ $FAIL == 0 ]]

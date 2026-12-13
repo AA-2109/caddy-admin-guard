@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,9 +36,10 @@ func openAuditLog(dest string) (*slog.Logger, func(), error) {
 // --- failed-auth lockout -------------------------------------------
 
 type lockoutEntry struct {
-	fails      int
-	lockedTill time.Time
-	lockLevel  int // escalates lock duration
+	fails       int
+	lockedTill  time.Time
+	lockLevel   int // escalates lock duration
+	lastFailure time.Time
 }
 
 type lockout struct {
@@ -53,34 +56,111 @@ const (
 	lockoutThreshold = 5
 	lockoutBase      = 5 * time.Minute
 	lockoutMax       = time.Hour
+	// Failures older than this no longer count toward the
+	// threshold, and a clean period this long resets escalation.
+	lockoutDecay = time.Hour
+	// Hard bound on tracked source IPs; stale entries are pruned
+	// well before this, oldest non-locked entries evicted at it.
+	lockoutMaxEntries = 10000
 )
 
-func (l *lockout) locked(ip string) bool {
+// pruneLocked drops entries that are neither locked nor recent.
+// Caller holds l.mu.
+func (l *lockout) pruneLocked(now time.Time) {
+	for ip, e := range l.entries {
+		if now.Before(e.lockedTill) {
+			continue
+		}
+		if now.Sub(e.lastFailure) > lockoutDecay {
+			delete(l.entries, ip)
+		}
+	}
+	if len(l.entries) <= lockoutMaxEntries {
+		return
+	}
+	// Still too many (rotating source IPs): evict oldest
+	// non-locked entries until within bound.
+	type candidate struct {
+		ip string
+		at time.Time
+	}
+	var cands []candidate
+	for ip, e := range l.entries {
+		if !now.Before(e.lockedTill) {
+			cands = append(cands, candidate{ip, e.lastFailure})
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].at.Before(cands[j].at) })
+	// Evict in a batch (down to 90% of cap) so a rotating-IP
+	// flood does not trigger a full scan per request.
+	target := lockoutMaxEntries * 9 / 10
+	for _, c := range cands {
+		if len(l.entries) <= target {
+			break
+		}
+		delete(l.entries, c.ip)
+	}
+}
+
+// lockedFor reports whether ip is locked and for how much longer.
+func (l *lockout) lockedFor(ip string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	e := l.entries[ip]
-	return e != nil && l.now().Before(e.lockedTill)
+	if e == nil {
+		return false, 0
+	}
+	now := l.now()
+	if now.Before(e.lockedTill) {
+		return true, e.lockedTill.Sub(now)
+	}
+	if now.Sub(e.lastFailure) > lockoutDecay {
+		delete(l.entries, ip)
+	}
+	return false, 0
+}
+
+func (l *lockout) locked(ip string) bool {
+	ok, _ := l.lockedFor(ip)
+	return ok
 }
 
 // recordFailure counts a failed auth; returns true if now locked.
 func (l *lockout) recordFailure(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := l.now()
+	if len(l.entries) >= lockoutMaxEntries {
+		l.pruneLocked(now)
+	}
 	e := l.entries[ip]
 	if e == nil {
 		e = &lockoutEntry{}
 		l.entries[ip] = e
 	}
+	if !e.lastFailure.IsZero() && now.Sub(e.lastFailure) > lockoutDecay &&
+		!now.Before(e.lockedTill) {
+		// Clean period: old failures and escalation are forgotten.
+		e.fails = 0
+		e.lockLevel = 0
+	}
+	e.lastFailure = now
 	e.fails++
 	if e.fails >= lockoutThreshold {
 		d := lockoutBase << e.lockLevel
 		if d > lockoutMax {
 			d = lockoutMax
 		}
-		e.lockedTill = l.now().Add(d)
+		e.lockedTill = now.Add(d)
 		e.lockLevel++
 		e.fails = 0
+		if len(l.entries) > lockoutMaxEntries {
+			l.pruneLocked(now)
+		}
 		return true
+	}
+	if len(l.entries) > lockoutMaxEntries {
+		l.pruneLocked(now)
 	}
 	return false
 }
@@ -136,7 +216,16 @@ func allowed(method, p string, readOnly bool) bool {
 	case (method == http.MethodPost || method == http.MethodPatch ||
 		method == http.MethodPut || method == http.MethodDelete) &&
 		strings.HasPrefix(p, "/config/"):
+		// Explicitly deny root mutation (POST /config/ cleans to
+		// /config, but do not rely on that accident): replacing
+		// the whole config goes through POST /load, which gets
+		// its admin section inspected.
+		if p == "/config/" {
+			return false
+		}
 		// Never let the API rewrite its own admin endpoint config.
+		// Exact segment match: /config/administrator is an
+		// ordinary config key and stays allowed.
 		if p == "/config/admin" || strings.HasPrefix(p, "/config/admin/") {
 			return false
 		}
@@ -145,36 +234,86 @@ func allowed(method, p string, readOnly bool) bool {
 	return false
 }
 
-// loadBodyChangesAdminListen inspects a POST /load JSON body: if it
-// sets admin.listen to anything non-loopback (or disables origin
-// enforcement), the request is refused. Token holders are trusted
-// admins, but silently re-binding the raw admin API to the LAN is
-// exactly the accident this daemon exists to prevent.
-func loadBodyChangesAdminListen(body []byte) bool {
-	var doc struct {
-		Admin *struct {
-			Listen        string   `json:"listen"`
-			EnforceOrigin *bool    `json:"enforce_origin"`
-			Origins       []string `json:"origins"`
-		} `json:"admin"`
+// loadBodyAdminViolation inspects a POST /load JSON body and
+// returns a refusal reason, or "" if the body is acceptable.
+//
+// Policy (accident prevention for trusted token holders): the
+// admin section must be absent, or contain only
+//   - "listen": a loopback TCP address (localhost / 127.0.0.0/8 /
+//     ::1). "off", wildcard, LAN addresses and unix sockets are
+//     refused: they would move or kill the raw admin API the
+//     guard forwards to.
+//   - "enforce_origin": true only. If "origins" is present,
+//     enforce_origin must be explicitly true.
+//   - "origins": list of strings (only meaningful with the above).
+//
+// Any other admin key — notably "remote" (the mTLS listener),
+// which would open a second, unguarded admin endpoint — is
+// refused. Unparseable bodies fail closed.
+func loadBodyAdminViolation(body []byte) string {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return "request body is not valid JSON"
 	}
-	if err := json.Unmarshal(body, &doc); err != nil || doc.Admin == nil {
+	rawAdmin, present := doc["admin"]
+	if !present || string(rawAdmin) == "null" {
+		return ""
+	}
+	var admin map[string]json.RawMessage
+	if err := json.Unmarshal(rawAdmin, &admin); err != nil {
+		return "admin section is not an object"
+	}
+	for key := range admin {
+		switch key {
+		case "listen", "enforce_origin", "origins":
+		default:
+			return "admin." + key + " may not be set through the guard"
+		}
+	}
+	if raw, ok := admin["listen"]; ok {
+		var listen string
+		if err := json.Unmarshal(raw, &listen); err != nil {
+			return "admin.listen is not a string"
+		}
+		if !isLoopbackListen(listen) {
+			return "admin.listen must stay on loopback"
+		}
+	}
+	enforce := false
+	if raw, ok := admin["enforce_origin"]; ok {
+		if err := json.Unmarshal(raw, &enforce); err != nil {
+			return "admin.enforce_origin is not a boolean"
+		}
+		if !enforce {
+			return "admin.enforce_origin may not be disabled"
+		}
+	}
+	if raw, ok := admin["origins"]; ok {
+		var origins []string
+		if err := json.Unmarshal(raw, &origins); err != nil {
+			return "admin.origins is not a list of strings"
+		}
+		if !enforce {
+			return "admin.origins requires admin.enforce_origin=true"
+		}
+	}
+	return ""
+}
+
+// isLoopbackListen reports whether a Caddy admin listen address
+// is a loopback TCP address like "localhost:2019" or
+// "127.0.0.1:2019" or "[::1]:2019".
+func isLoopbackListen(listen string) bool {
+	listen = strings.TrimSpace(listen)
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil || port == "" {
 		return false
 	}
-	listen := strings.TrimSpace(doc.Admin.Listen)
-	if listen == "" || listen == "off" {
-		return false
-	}
-	host := listen
-	if h, _, err := net.SplitHostPort(listen); err == nil {
-		host = h
-	}
-	host = strings.Trim(host, "[]")
 	if host == "localhost" {
-		return false
+		return true
 	}
 	ip := net.ParseIP(host)
-	return ip == nil || !ip.IsLoopback()
+	return ip != nil && ip.IsLoopback()
 }
 
 // --- guard handler --------------------------------------------------
@@ -184,13 +323,19 @@ type guard struct {
 	audit  *slog.Logger
 	lock   *lockout
 	client *http.Client
+	sem    chan struct{} // concurrency limit
 }
 
 func newGuard(cfg *config, audit *slog.Logger) *guard {
+	maxConcurrent := cfg.MaxConcurrent
+	if maxConcurrent < 1 {
+		maxConcurrent = 64
+	}
 	return &guard{
 		cfg:   cfg,
 		audit: audit,
 		lock:  newLockout(),
+		sem:   make(chan struct{}, maxConcurrent),
 		client: &http.Client{
 			Timeout: 30 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -227,20 +372,30 @@ func (g *guard) cidrAllowed(ipStr string) bool {
 // authenticate checks the bearer token in constant time against
 // every configured hash (no early exit on match position beyond
 // name lookup; comparison itself is constant-time per hash).
-func (g *guard) authenticate(r *http.Request) (string, bool) {
-	h := r.Header.Get("Authorization")
-	token, ok := strings.CutPrefix(h, "Bearer ")
-	if !ok || token == "" {
-		return "", false
+// The scheme is case-insensitive per RFC 7235. Duplicate
+// Authorization headers are malformed and rejected outright
+// (first-wins would let a smuggled second header confuse
+// downstream logging/proxies); the caller answers 400 for those.
+func (g *guard) authenticate(r *http.Request) (name string, ok, malformed bool) {
+	values := r.Header.Values("Authorization")
+	if len(values) > 1 {
+		return "", false, true
+	}
+	if len(values) == 0 {
+		return "", false, false
+	}
+	scheme, token, found := strings.Cut(values[0], " ")
+	if !found || !strings.EqualFold(scheme, "Bearer") ||
+		token == "" || strings.ContainsAny(token, " \t") {
+		return "", false, false
 	}
 	sum := sha256.Sum256([]byte(token))
-	name := ""
 	for n, hash := range g.cfg.Tokens {
 		if subtle.ConstantTimeCompare(sum[:], hash[:]) == 1 {
 			name = n
 		}
 	}
-	return name, name != ""
+	return name, name != "", false
 }
 
 type statusRecorder struct {
@@ -269,6 +424,24 @@ func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		)
 	}()
 
+	// Concurrency limit: shed load instead of queueing unbounded
+	// work (slow upstream, connection floods).
+	select {
+	case g.sem <- struct{}{}:
+		defer func() { <-g.sem }()
+	default:
+		rec.Header().Set("Retry-After", "1")
+		http.Error(rec, "busy", http.StatusServiceUnavailable)
+		return
+	}
+
+	// CIDR allowlist applies to everything, including /healthz:
+	// no unauthenticated liveness oracle for disallowed sources.
+	if !g.cidrAllowed(ip) {
+		http.Error(rec, "forbidden", http.StatusForbidden)
+		return
+	}
+
 	// Unauthenticated health check: reveals nothing but liveness.
 	if r.Method == http.MethodGet && r.URL.Path == "/healthz" {
 		rec.Header().Set("Content-Type", "text/plain")
@@ -276,16 +449,17 @@ func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !g.cidrAllowed(ip) {
-		http.Error(rec, "forbidden", http.StatusForbidden)
-		return
-	}
-	if g.lock.locked(ip) {
-		rec.Header().Set("Retry-After", "300")
+	if locked, remaining := g.lock.lockedFor(ip); locked {
+		secs := int(remaining.Seconds()) + 1
+		rec.Header().Set("Retry-After", strconv.Itoa(secs))
 		http.Error(rec, "too many failed attempts", http.StatusTooManyRequests)
 		return
 	}
-	name, ok := g.authenticate(r)
+	name, ok, malformed := g.authenticate(r)
+	if malformed {
+		http.Error(rec, "bad request", http.StatusBadRequest)
+		return
+	}
 	if !ok {
 		if g.lock.recordFailure(ip) {
 			g.audit.Warn("auth lockout engaged", "source_ip", ip)
@@ -308,12 +482,12 @@ func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(rec, "request too large", http.StatusRequestEntityTooLarge)
 		return
 	}
-	if r.Method == http.MethodPost && p == "/load" &&
-		loadBodyChangesAdminListen(body) {
-		http.Error(rec,
-			"refusing to rebind admin API beyond loopback",
-			http.StatusForbidden)
-		return
+	if r.Method == http.MethodPost && p == "/load" {
+		if reason := loadBodyAdminViolation(body); reason != "" {
+			http.Error(rec, "refusing /load: "+reason,
+				http.StatusForbidden)
+			return
+		}
 	}
 
 	g.proxy(rec, r, p, body)
@@ -333,6 +507,20 @@ var hopHeaders = map[string]bool{
 	"Content-Length":      true,
 }
 
+// requestStripHeaders are client headers never forwarded upstream:
+// Origin can trip Caddy's origin checks, Cookie is meaningless to
+// the admin API, and forwarding headers would let a client spoof
+// its apparent source in Caddy's logs.
+var requestStripHeaders = map[string]bool{
+	"Origin":            true,
+	"Cookie":            true,
+	"Forwarded":         true,
+	"X-Forwarded-For":   true,
+	"X-Forwarded-Host":  true,
+	"X-Forwarded-Proto": true,
+	"X-Forwarded-Port":  true,
+}
+
 func (g *guard) proxy(w http.ResponseWriter, r *http.Request, p string, body []byte) {
 	target := g.cfg.Upstream + p
 	if r.URL.RawQuery != "" {
@@ -349,7 +537,8 @@ func (g *guard) proxy(w http.ResponseWriter, r *http.Request, p string, body []b
 		return
 	}
 	for k, vs := range r.Header {
-		if hopHeaders[http.CanonicalHeaderKey(k)] {
+		canon := http.CanonicalHeaderKey(k)
+		if hopHeaders[canon] || requestStripHeaders[canon] {
 			continue
 		}
 		for _, v := range vs {

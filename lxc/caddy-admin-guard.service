@@ -2,6 +2,8 @@
 Description=Authenticated proxy for Caddy admin API
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -11,7 +13,10 @@ EnvironmentFile=/etc/caddy-admin-guard/guard.env
 ExecStart=/opt/caddy-admin-guard/caddy-admin-guard
 Restart=on-failure
 RestartSec=2
+UMask=0077
 NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
@@ -19,11 +24,20 @@ PrivateDevices=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
+ProtectHostname=true
+ProtectClock=true
 RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=true
+RemoveIPC=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
 RestrictRealtime=true
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# AUDIT_LOG (guard.env) must be "stdout" (journal) or a path under
+# this state directory: ProtectSystem=strict makes everything
+# else read-only, and the guard refuses to start if it cannot
+# open its audit log.
 ReadWritePaths=/var/lib/caddy-admin-guard
 StateDirectory=caddy-admin-guard
 StateDirectoryMode=0700

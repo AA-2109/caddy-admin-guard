@@ -30,7 +30,14 @@ env_get() {
 # the original to FILE.bak (mode 600) once, only on change.
 _env_rewrite() {
   local file=$1 prog=$2; shift 2
-  local dir tmp
+  local dir tmp owner=""
+  # Write through symlinks: replace the target, never the link.
+  if [[ -L $file ]]; then
+    file=$(readlink -f "$file")
+  fi
+  # Preserve ownership across the atomic replace (mode is forced
+  # to 600: these files hold secrets).
+  owner=$(stat -c '%u:%g' "$file" 2>/dev/null || true)
   dir=$(dirname "$file")
   tmp=$(mktemp "$dir/.panel-env.XXXXXX")
   # shellcheck disable=SC2064
@@ -46,6 +53,9 @@ _env_rewrite() {
     install -m 600 "$file" "$file.bak"
   fi
   chmod 600 "$tmp"
+  if [[ -n $owner ]]; then
+    chown "$owner" "$tmp" 2>/dev/null || true
+  fi
   mv -f "$tmp" "$file"
   trap - RETURN
   ENV_REWRITE_CHANGED=1
@@ -58,6 +68,12 @@ _env_rewrite() {
 # Sets PANEL_ENV_CHANGED=1/0.
 panel_env_upsert() {
   local file=$1 url=$2 token=$3 fingerprint=$4
+  if [[ -z $fingerprint ]]; then
+    # Never overwrite a good pin with an empty value: that would
+    # silently un-pin the panel's TLS verification.
+    echo "panel_env_upsert: empty fingerprint; refusing to update $file" >&2
+    return 1
+  fi
   if [[ -z $token && -z $(env_get "$file" CADDY_ADMIN_TOKEN) ]]; then
     echo "panel_env_upsert: no token given and none in $file" >&2
     return 1
@@ -115,12 +131,19 @@ panel_env_remove_matching() {
   PANEL_ENV_CHANGED=$ENV_REWRITE_CHANGED
 }
 
-# guard_token_entries GUARD_ENV_FILE -> "name:hash" lines
+# guard_token_entries GUARD_ENV_FILE -> "name:hash" lines, from
+# TOKEN_HASH and from TOKEN_FILE (if configured and readable), so
+# uninstall matching and name-uniqueness see every token.
 guard_token_entries() {
-  local spec
+  local spec token_file
   spec=$(env_get "$1" TOKEN_HASH)
-  [[ -n $spec ]] || return 0
-  tr ',' '\n' <<<"$spec" | sed 's/^ *//; s/ *$//' | grep -v '^$' || true
+  if [[ -n $spec ]]; then
+    tr ',' '\n' <<<"$spec" | sed 's/^ *//; s/ *$//' | grep -v '^$' || true
+  fi
+  token_file=$(env_get "$1" TOKEN_FILE)
+  if [[ -n $token_file && -f $token_file ]]; then
+    sed 's/^ *//; s/ *$//' "$token_file" | grep -v '^$' | grep -v '^#' || true
+  fi
 }
 
 # guard_token_hash_matches GUARD_ENV_FILE PLAINTEXT_TOKEN
@@ -148,18 +171,29 @@ unique_token_name() {
 # preserving the rest of the file. Atomic, mode 600.
 guard_add_token_hash() {
   local file=$1 name=$2 hash=$3
-  # shellcheck disable=SC2016 # $0 is awk's, not the shell's
+  # sq is passed in because the awk program is single-quoted.
+  # shellcheck disable=SC2016 # $0 etc. are awk's, not the shell's
   _env_rewrite "$file" '
     BEGIN { seen=0 }
     /^TOKEN_HASH=/ {
       seen=1
-      if ($0 ~ /= *$/) print "TOKEN_HASH=" name ":" hash
-      else print $0 "," name ":" hash
+      line=$0
+      # Quoted value: append inside the quotes, never after them.
+      if (line ~ /^TOKEN_HASH=".*"$/) {
+        sub(/"$/, "", line)
+        if (line ~ /="$/) print line name ":" hash "\""
+        else print line "," name ":" hash "\""
+      } else if (match(line, "^TOKEN_HASH=" sq ".*" sq "$")) {
+        line=substr(line, 1, length(line)-1)
+        if (substr(line, length(line)) == "=") print line name ":" hash sq
+        else print line "," name ":" hash sq
+      } else if (line ~ /= *$/) print "TOKEN_HASH=" name ":" hash
+      else print line "," name ":" hash
       next
     }
     { print }
     END { if (!seen) print "TOKEN_HASH=" name ":" hash }' \
-    -v name="$name" -v hash="$hash"
+    -v name="$name" -v hash="$hash" -v sq="'"
 }
 
 # listen_to_panel_url LISTEN_ADDR -> https://host:port for a
@@ -231,7 +265,10 @@ ensure_panel_token() {
 # restarts the panel only if the env actually changed.
 sync_panel_env() {
   local panel_env=$1 url=$2 token=$3 fingerprint=$4
-  panel_env_upsert "$panel_env" "$url" "$token" "$fingerprint"
+  if ! panel_env_upsert "$panel_env" "$url" "$token" "$fingerprint"; then
+    echo "Panel env NOT updated (see above); existing values left as-is." >&2
+    return 1
+  fi
   if [[ -n $token ]]; then
     echo "Wrote CADDY_ADMIN_URL/CADDY_ADMIN_TOKEN/CADDY_ADMIN_TLS_FINGERPRINT"
     echo "to $panel_env (token not printed; backup: $panel_env.bak)."
@@ -240,4 +277,48 @@ sync_panel_env() {
     echo "existing CADDY_ADMIN_TOKEN left untouched."
   fi
   maybe_restart_panel "$PANEL_ENV_CHANGED"
+}
+
+# remove_panel_env_backup PANEL_ENV_FILE
+# Deletes the one-time .bak (which contains the panel env as it
+# was before the guard first wrote to it, secrets included).
+# Called by uninstall.sh --purge.
+remove_panel_env_backup() {
+  local target=$1
+  if [[ -L $target ]]; then
+    target=$(readlink -f "$target")
+  fi
+  if [[ -e $target.bak ]]; then
+    rm -f "$target.bak"
+    echo "Removed panel env backup $target.bak."
+  fi
+}
+
+# atomic_install_binary SRC DEST
+# Installs SRC as DEST via temp file + rename in the same
+# directory (never overwrites a running binary in place, so no
+# ETXTBSY and no half-written executable). The previous binary
+# is kept as DEST.prev for rollback.
+atomic_install_binary() {
+  local src=$1 dest=$2 dir tmp
+  dir=$(dirname "$dest")
+  mkdir -p "$dir"
+  tmp=$(mktemp "$dir/.caddy-admin-guard.XXXXXX")
+  install -m 0755 "$src" "$tmp"
+  if [[ -e $dest ]]; then
+    cp -a "$dest" "$dest.prev"
+  fi
+  mv -f "$tmp" "$dest"
+}
+
+# rollback_binary DEST
+# Restores DEST.prev over DEST (atomically). Returns 1 if there
+# is no previous binary.
+rollback_binary() {
+  local dest=$1 dir tmp
+  [[ -e $dest.prev ]] || return 1
+  dir=$(dirname "$dest")
+  tmp=$(mktemp "$dir/.caddy-admin-guard.XXXXXX")
+  install -m 0755 "$dest.prev" "$tmp"
+  mv -f "$tmp" "$dest"
 }

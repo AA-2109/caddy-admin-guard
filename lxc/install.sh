@@ -42,13 +42,19 @@ if [[ $PANEL_ENV_AUTO == 1 && $PANEL_ENV_PRESENT == 1 ]]; then
 fi
 
 # Binary: build from source if Go is present, else use a prebuilt
-# binary placed next to this script / in the repo root.
+# binary placed next to this script / in the repo root. Installed
+# atomically (temp + rename, previous kept as .prev for rollback):
+# never overwrite a running binary in place.
 mkdir -p "$INSTALL_DIR" "$ETC_DIR" "$STATE_DIR"
 if command -v go >/dev/null 2>&1; then
   (cd "$SRC_DIR" && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' \
-    -o "$INSTALL_DIR/caddy-admin-guard" .)
+    -o "$INSTALL_DIR/.caddy-admin-guard.build" .)
+  atomic_install_binary "$INSTALL_DIR/.caddy-admin-guard.build" \
+    "$INSTALL_DIR/caddy-admin-guard"
+  rm -f "$INSTALL_DIR/.caddy-admin-guard.build"
 elif [[ -x "$SRC_DIR/caddy-admin-guard" ]]; then
-  install -m 0755 "$SRC_DIR/caddy-admin-guard" "$INSTALL_DIR/caddy-admin-guard"
+  atomic_install_binary "$SRC_DIR/caddy-admin-guard" \
+    "$INSTALL_DIR/caddy-admin-guard"
 else
   echo "No Go toolchain and no prebuilt ./caddy-admin-guard binary found." >&2
   echo "Build it elsewhere: CGO_ENABLED=0 go build -o caddy-admin-guard ." >&2
@@ -78,6 +84,9 @@ TLS_CERT=$STATE_DIR/guard-cert.pem
 TLS_KEY=$STATE_DIR/guard-key.pem
 # ALLOW_CIDRS=192.168.1.0/24
 # READ_ONLY=1
+# AUDIT_LOG=stdout   # or a path under $STATE_DIR (systemd
+#                    # ProtectSystem=strict makes other paths
+#                    # unwritable; startup fails if it cannot open)
 EOF
   chmod 600 "$ENV_FILE"
   echo "Generated panel token; only its hash is stored in $ENV_FILE."
@@ -91,11 +100,34 @@ fi
 PANEL_TOKEN="$(ensure_panel_token "$PANEL_ENV_FILE" "$ENV_FILE" \
   "$INSTALL_DIR/caddy-admin-guard" "$WRITE_PANEL_ENV" "$PANEL_TOKEN")"
 
+# Token recovery: if a plaintext token still has to reach the
+# panel env (or be printed), persist it mode 600 BEFORE restarting
+# anything, so a failed restart cannot lose it. Deleted once the
+# token has been delivered.
+RECOVERY_FILE="$STATE_DIR/INITIAL_PANEL_TOKEN"
+if [[ -n $PANEL_TOKEN ]]; then
+  (umask 077 && printf '%s\n' "$PANEL_TOKEN" >"$RECOVERY_FILE")
+  chmod 600 "$RECOVERY_FILE"
+fi
+
 install -m 0644 "$SRC_DIR/lxc/caddy-admin-guard.service" \
   /etc/systemd/system/caddy-admin-guard.service
 systemctl daemon-reload
 systemctl enable caddy-admin-guard >/dev/null
-systemctl restart caddy-admin-guard
+if ! systemctl restart caddy-admin-guard; then
+  echo "Guard failed to restart with the new binary." >&2
+  if rollback_binary "$INSTALL_DIR/caddy-admin-guard"; then
+    echo "Rolled back to the previous binary; restarting it." >&2
+    systemctl restart caddy-admin-guard || true
+  fi
+  if [[ -n $PANEL_TOKEN ]]; then
+    echo "The undelivered panel token is saved in $RECOVERY_FILE" >&2
+    echo "(mode 600). Fix the failure, re-run this installer, or" >&2
+    echo "copy it into the panel env manually and delete the file." >&2
+  fi
+  echo "Check: journalctl -u caddy-admin-guard" >&2
+  exit 1
+fi
 sleep 1
 systemctl --no-pager --lines=5 status caddy-admin-guard || true
 
@@ -112,7 +144,22 @@ echo
 echo "TLS fingerprint: ${FINGERPRINT:-unknown (check journalctl -u caddy-admin-guard)}"
 
 if [[ $WRITE_PANEL_ENV == 1 ]]; then
-  sync_panel_env "$PANEL_ENV_FILE" "$PANEL_URL" "$PANEL_TOKEN" "$FINGERPRINT"
+  if [[ -z $FINGERPRINT ]]; then
+    echo "Could not determine the guard TLS fingerprint (cert file" >&2
+    echo "and journal both unreadable); panel env NOT updated, so" >&2
+    echo "an existing fingerprint pin is preserved." >&2
+    if [[ -n $PANEL_TOKEN ]]; then
+      echo "Undelivered panel token saved in $RECOVERY_FILE." >&2
+    fi
+    exit 1
+  fi
+  if ! sync_panel_env "$PANEL_ENV_FILE" "$PANEL_URL" "$PANEL_TOKEN" "$FINGERPRINT"; then
+    if [[ -n $PANEL_TOKEN ]]; then
+      echo "Undelivered panel token saved in $RECOVERY_FILE." >&2
+    fi
+    exit 1
+  fi
+  rm -f "$RECOVERY_FILE"
 else
   if [[ $PANEL_ENV_AUTO == 0 ]]; then
     echo "Panel env auto-write skipped (--no-panel-env)."
@@ -125,9 +172,12 @@ else
     echo "  CADDY_ADMIN_TOKEN=$PANEL_TOKEN"
     echo "  (token shown once; only its hash is stored on this host)"
   else
-    echo "  CADDY_ADMIN_TOKEN=<the token issued earlier; generate a new"
-    echo "    one with: caddy-admin-guard gen-token -name panel>"
+    echo "  CADDY_ADMIN_TOKEN=<the token issued earlier; if lost,"
+    echo "    mint a replacement that actually activates with:"
+    echo "    sudo $INSTALL_DIR/caddy-admin-guard add-token -name panel-2"
+    echo "    then: sudo systemctl restart caddy-admin-guard>"
   fi
   echo "  CADDY_ADMIN_TLS_FINGERPRINT=$FINGERPRINT"
+  rm -f "$RECOVERY_FILE"
 fi
 echo "Done. Guard listens on ${LISTEN_ADDR:-:2020} (TLS), forwarding to Caddy's admin API."

@@ -28,13 +28,22 @@ import (
 	"time"
 )
 
-const version = "1.0.0"
+// version is injected at release build time:
+//
+//	go build -ldflags "-X main.version=0.1.0"
+var version = "0.1.0"
 
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "gen-token":
 			if err := genToken(os.Args[2:]); err != nil {
+				fmt.Fprintln(os.Stderr, "error:", err)
+				os.Exit(1)
+			}
+			return
+		case "add-token":
+			if err := addToken(os.Args[2:]); err != nil {
 				fmt.Fprintln(os.Stderr, "error:", err)
 				os.Exit(1)
 			}
@@ -73,6 +82,98 @@ func genToken(args []string) error {
 	return nil
 }
 
+// addToken generates a token and appends its hash to the
+// TOKEN_HASH line of the guard env file, atomically. This is the
+// recovery/rotation path: it actually activates the token (after
+// a guard restart), unlike gen-token which only prints a hash.
+func addToken(args []string) error {
+	fs := flag.NewFlagSet("add-token", flag.ContinueOnError)
+	name := fs.String("name", "default", "token name (for audit log / revocation)")
+	envFile := fs.String("env-file", "/etc/caddy-admin-guard/guard.env",
+		"guard env file to append the token hash to")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if !validTokenName(*name) {
+		return fmt.Errorf("invalid token name %q (letters, digits, - and _ only)", *name)
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return err
+	}
+	token := base64.RawURLEncoding.EncodeToString(raw)
+	sum := sha256.Sum256([]byte(token))
+	if err := appendTokenHashToEnvFile(*envFile, *name, hex.EncodeToString(sum[:])); err != nil {
+		return err
+	}
+	fmt.Printf("Token (shown once, give this to the client):\n  %s\n\n", token)
+	fmt.Printf("Hash added to %s as %q. Restart the guard to activate:\n  systemctl restart caddy-admin-guard\n",
+		*envFile, *name)
+	return nil
+}
+
+// appendTokenHashToEnvFile appends name:hash to the TOKEN_HASH
+// value in an env file, creating the line if absent and handling
+// quoted values (TOKEN_HASH="a:b" gains the entry inside the
+// quotes). Duplicate names or hashes are refused. The rewrite is
+// atomic (temp file + rename) and preserves the file mode.
+func appendTokenHashToEnvFile(path, name, hashHex string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	mode := os.FileMode(0o600)
+	if info, err := os.Stat(path); err == nil {
+		mode = info.Mode().Perm()
+	}
+	lines := strings.Split(string(data), "\n")
+	found := false
+	for i, line := range lines {
+		value, ok := strings.CutPrefix(line, "TOKEN_HASH=")
+		if !ok {
+			continue
+		}
+		found = true
+		quote := ""
+		inner := strings.TrimSpace(value)
+		if len(inner) >= 2 && (inner[0] == '"' || inner[0] == '\'') &&
+			inner[len(inner)-1] == inner[0] {
+			quote = string(inner[0])
+			inner = inner[1 : len(inner)-1]
+		}
+		for _, entry := range strings.Split(inner, ",") {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			entryName, entryHash := "default", entry
+			if j := strings.LastIndex(entry, ":"); j >= 0 {
+				entryName, entryHash = entry[:j], entry[j+1:]
+			}
+			if entryName == name {
+				return fmt.Errorf("token name %q already exists in %s", name, path)
+			}
+			if strings.EqualFold(entryHash, hashHex) {
+				return fmt.Errorf("token hash already present in %s (as %q)", path, entryName)
+			}
+		}
+		if strings.TrimSpace(inner) == "" {
+			inner = name + ":" + hashHex
+		} else {
+			inner = strings.TrimRight(inner, " \t") + "," + name + ":" + hashHex
+		}
+		lines[i] = "TOKEN_HASH=" + quote + inner + quote
+	}
+	if !found {
+		// Keep a single trailing newline.
+		for len(lines) > 0 && lines[len(lines)-1] == "" {
+			lines = lines[:len(lines)-1]
+		}
+		lines = append(lines, "TOKEN_HASH="+name+":"+hashHex, "")
+	}
+	return writeFileAtomic(path, []byte(strings.Join(lines, "\n")), mode)
+}
+
 func validTokenName(name string) bool {
 	if name == "" || len(name) > 64 {
 		return false
@@ -99,7 +200,7 @@ func run(args []string) error {
 	}
 	defer closeAudit()
 
-	cert, fingerprint, err := loadOrCreateCert(cfg.TLSCert, cfg.TLSKey)
+	cert, fingerprint, err := loadOrCreateCert(cfg.TLSCert, cfg.TLSKey, cfg.ListenAddr)
 	if err != nil {
 		return err
 	}
