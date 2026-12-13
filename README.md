@@ -1,5 +1,7 @@
 # caddy-admin-guard
 
+[![Tests](https://github.com/AA-2109/caddy-admin-guard/actions/workflows/tests.yml/badge.svg)](https://github.com/AA-2109/caddy-admin-guard/actions/workflows/tests.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) ![Go 1.27](https://img.shields.io/badge/go-1.27-blue.svg) [![Last commit](https://img.shields.io/github/last-commit/AA-2109/caddy-admin-guard)](https://github.com/AA-2109/caddy-admin-guard/commits/main)
+
 Authenticated proxy for [Caddy](https://caddyserver.com)'s admin
 API.
 
